@@ -1,0 +1,442 @@
+openapi: "3.0.3"
+info:
+  title: CaseCellShop API
+  description: |
+    API backend da CaseCellShop — catálogo de produtos com cache, checkout assíncrono e consulta de status de pedido.
+
+    **Design decisions:**
+    - Todos os erros seguem RFC 7807 (Problem Details for HTTP APIs)
+    - `correlationId` é propagado em todas as respostas para rastreabilidade end-to-end
+    - Checkout retorna 202 Accepted — o processamento é assíncrono via BullMQ
+    - Header `Idempotency-Key` previne pedidos duplicados em caso de retry/duplo clique
+  version: "1.0.0"
+  contact:
+    name: CaseCellShop Backend Team
+
+servers:
+  - url: http://localhost:3000
+    description: Desenvolvimento local
+
+tags:
+  - name: Products
+    description: Catálogo de produtos com cache multicamada
+  - name: Checkout
+    description: Checkout assíncrono com garantia de idempotência
+  - name: Orders
+    description: Consulta de status de pedidos
+  - name: Infra
+    description: Saúde e métricas do serviço
+
+paths:
+  /products:
+    get:
+      tags: [Products]
+      summary: Listar catálogo de produtos
+      description: |
+        Retorna todos os produtos disponíveis. Utiliza cache multicamada (L1 in-process + L2 Redis).
+
+        **Cache headers na resposta:**
+        - `X-Cache: HIT | MISS | STALE` — indica se o resultado veio do cache
+        - `X-Cache-Level: l1 | l2 | miss | stale` — indica a camada do cache utilizada
+        - `X-Cache-Fallback: true` — presente quando dados desatualizados estão sendo servidos
+      operationId: listProducts
+      parameters:
+        - name: X-Correlation-Id
+          in: header
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: ID de correlação para rastreamento distribuído. Gerado automaticamente se não fornecido.
+      responses:
+        "200":
+          description: Lista de produtos retornada com sucesso
+          headers:
+            X-Cache:
+              schema:
+                type: string
+                enum: [HIT, MISS, STALE]
+            X-Cache-Level:
+              schema:
+                type: string
+                enum: [l1, l2, miss, stale]
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProductListResponse"
+              example:
+                data:
+                  - id: prod-001
+                    name: "Capinha iPhone 15 Pro Max — Silicone Preta"
+                    description: "Capinha de silicone premium com proteção MagSafe."
+                    price: 4990
+                    priceFormatted: "R$ 49,90"
+                    imageUrl: "https://example.com/products/001.jpg"
+                    categoryId: "iphone"
+                    inStock: true
+                meta:
+                  count: 4
+                  cacheHit: true
+                  cacheLevel: l2
+                  correlationId: "550e8400-e29b-41d4-a716-446655440000"
+        "503":
+          description: Serviço temporariamente indisponível (ERP sem resposta e sem dados em cache)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /checkout:
+    post:
+      tags: [Checkout]
+      summary: Iniciar checkout assíncrono
+      description: |
+        Inicia uma compra. Retorna 202 Accepted imediatamente após:
+        1. Validar o payload
+        2. Verificar idempotência (header `Idempotency-Key`)
+        3. Decrementar estoque atomicamente
+        4. Persistir o pedido (status: pending)
+        5. Publicar mensagem na fila para processamento pelo ERP
+
+        O processamento pelo ERP ocorre assincronamente. Use `GET /orders/{orderId}/status` para acompanhar.
+
+        **Idempotência:** envie o header `Idempotency-Key` com um UUID gerado no cliente.
+        Múltiplas requisições com a mesma chave retornam o mesmo `orderId` sem criar novos pedidos.
+      operationId: createCheckout
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+            format: uuid
+          description: Chave de idempotência. Previne pedidos duplicados em retry e duplo clique.
+        - name: X-Correlation-Id
+          in: header
+          required: false
+          schema:
+            type: string
+            format: uuid
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/CheckoutRequest"
+            example:
+              productId: "prod-001"
+              quantity: 2
+              userId: "user-123"
+      responses:
+        "202":
+          description: Checkout aceito — processamento iniciado
+          headers:
+            X-Correlation-Id:
+              schema:
+                type: string
+                format: uuid
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CheckoutAcceptedResponse"
+              example:
+                orderId: "ord-550e8400-e29b-41d4-a716-446655440000"
+                status: "pending"
+                estimatedProcessingTimeMs: 30000
+                statusUrl: "/orders/ord-550e8400/status"
+                correlationId: "550e8400-e29b-41d4-a716-446655440000"
+        "200":
+          description: Resposta idempotente — pedido já existia para esta Idempotency-Key
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/IdempotentResponse"
+        "404":
+          description: Produto não encontrado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+        "409":
+          description: Estoque insuficiente — overselling bloqueado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+              example:
+                type: "https://casecellshop.com/errors/insufficient-stock"
+                title: "Insufficient Stock"
+                status: 409
+                detail: "Only 0 unit(s) available for product prod-001"
+                instance: "/checkout"
+                correlationId: "550e8400-e29b-41d4-a716-446655440000"
+        "422":
+          description: Payload inválido
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ValidationProblemDetails"
+
+  /orders/{orderId}/status:
+    get:
+      tags: [Orders]
+      summary: Consultar status do pedido
+      description: |
+        Retorna o status atual de um pedido. Transitions possíveis:
+        `pending` → `processing` → `confirmed` | `failed`
+
+        Poll a cada 2-5 segundos até status final (confirmed ou failed).
+      operationId: getOrderStatus
+      parameters:
+        - name: orderId
+          in: path
+          required: true
+          schema:
+            type: string
+          description: ID do pedido retornado pelo POST /checkout
+          example: "ord-550e8400-e29b-41d4-a716-446655440000"
+        - name: X-Correlation-Id
+          in: header
+          required: false
+          schema:
+            type: string
+            format: uuid
+      responses:
+        "200":
+          description: Status do pedido retornado com sucesso
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/OrderStatusResponse"
+              example:
+                orderId: "ord-550e8400-e29b-41d4-a716-446655440000"
+                status: "confirmed"
+                productId: "prod-001"
+                quantity: 2
+                totalPrice: 9980
+                erpReference: "ERP-1716825600-ABC12"
+                createdAt: "2024-01-15T10:30:00.000Z"
+                updatedAt: "2024-01-15T10:30:05.000Z"
+                correlationId: "550e8400-e29b-41d4-a716-446655440000"
+        "404":
+          description: Pedido não encontrado
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ProblemDetails"
+
+  /health:
+    get:
+      tags: [Infra]
+      summary: Health check
+      operationId: healthCheck
+      responses:
+        "200":
+          description: Serviço saudável
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status:
+                    type: string
+                    example: ok
+                  version:
+                    type: string
+                    example: "1.0.0"
+
+  /metrics:
+    get:
+      tags: [Infra]
+      summary: Métricas Prometheus
+      description: Endpoint de métricas no formato Prometheus/OpenMetrics. Consumido pelo Datadog Agent ou Prometheus.
+      operationId: getMetrics
+      responses:
+        "200":
+          description: Métricas no formato texto Prometheus
+          content:
+            text/plain:
+              schema:
+                type: string
+
+components:
+  schemas:
+    Product:
+      type: object
+      required: [id, name, description, price, priceFormatted, imageUrl, categoryId, inStock]
+      properties:
+        id:
+          type: string
+          example: "prod-001"
+        name:
+          type: string
+          example: "Capinha iPhone 15 Pro Max — Silicone Preta"
+        description:
+          type: string
+          example: "Capinha de silicone premium com proteção MagSafe."
+        price:
+          type: integer
+          description: Preço em centavos (evita problemas de ponto flutuante)
+          example: 4990
+        priceFormatted:
+          type: string
+          description: Preço formatado em BRL
+          example: "R$ 49,90"
+        imageUrl:
+          type: string
+          format: uri
+          example: "https://example.com/products/001.jpg"
+        categoryId:
+          type: string
+          example: "iphone"
+        inStock:
+          type: boolean
+          example: true
+
+    ProductListResponse:
+      type: object
+      required: [data, meta]
+      properties:
+        data:
+          type: array
+          items:
+            $ref: "#/components/schemas/Product"
+        meta:
+          type: object
+          required: [count, cacheHit, cacheLevel, correlationId]
+          properties:
+            count:
+              type: integer
+              example: 4
+            cacheHit:
+              type: boolean
+              example: true
+            cacheLevel:
+              type: string
+              enum: [l1, l2, miss, stale]
+              example: l2
+            correlationId:
+              type: string
+              format: uuid
+
+    CheckoutRequest:
+      type: object
+      required: [productId, quantity]
+      properties:
+        productId:
+          type: string
+          example: "prod-001"
+        quantity:
+          type: integer
+          minimum: 1
+          maximum: 100
+          example: 2
+        userId:
+          type: string
+          example: "user-123"
+
+    CheckoutAcceptedResponse:
+      type: object
+      required: [orderId, status, estimatedProcessingTimeMs, statusUrl, correlationId]
+      properties:
+        orderId:
+          type: string
+          example: "ord-550e8400-e29b-41d4-a716-446655440000"
+        status:
+          type: string
+          enum: [pending]
+          example: pending
+        estimatedProcessingTimeMs:
+          type: integer
+          example: 30000
+        statusUrl:
+          type: string
+          example: "/orders/ord-550e8400/status"
+        correlationId:
+          type: string
+          format: uuid
+
+    IdempotentResponse:
+      type: object
+      properties:
+        orderId:
+          type: string
+        status:
+          type: string
+        idempotent:
+          type: boolean
+          example: true
+        correlationId:
+          type: string
+
+    OrderStatusResponse:
+      type: object
+      required: [orderId, status, productId, quantity, totalPrice, createdAt, updatedAt, correlationId]
+      properties:
+        orderId:
+          type: string
+        status:
+          type: string
+          enum: [pending, processing, confirmed, failed]
+        productId:
+          type: string
+        quantity:
+          type: integer
+        totalPrice:
+          type: integer
+          description: Total em centavos
+        erpReference:
+          type: string
+          nullable: true
+          description: ID do pedido no ERP (disponível após confirmação)
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        correlationId:
+          type: string
+          format: uuid
+
+    ProblemDetails:
+      type: object
+      description: RFC 7807 — Problem Details for HTTP APIs
+      required: [type, title, status, detail, instance, correlationId]
+      properties:
+        type:
+          type: string
+          format: uri
+          example: "https://casecellshop.com/errors/insufficient-stock"
+        title:
+          type: string
+          example: "Insufficient Stock"
+        status:
+          type: integer
+          example: 409
+        detail:
+          type: string
+          example: "Only 0 unit(s) available for product prod-001"
+        instance:
+          type: string
+          example: "/checkout"
+        correlationId:
+          type: string
+          format: uuid
+
+    ValidationProblemDetails:
+      allOf:
+        - $ref: "#/components/schemas/ProblemDetails"
+        - type: object
+          properties:
+            errors:
+              type: object
+              description: Field-level validation errors
+              additionalProperties:
+                type: array
+                items:
+                  type: string

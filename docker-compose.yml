@@ -1,0 +1,41 @@
+version: "3.9"
+
+services:
+  redis:
+    image: redis:7-alpine
+    container_name: casecellshop-redis
+    ports:
+      - "6379:6379"
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  api:
+    build: .
+    container_name: casecellshop-api
+    ports:
+      - "3000:3000"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - REDIS_URL=redis://redis:6379
+      - LOG_LEVEL=info
+      - CACHE_TTL_PRODUCTS=900
+      - CACHE_TTL_PRICES=300
+      - CACHE_TTL_AVAILABILITY=30
+      - ERP_API_URL=http://erp-mock:4000
+      - ERP_TIMEOUT_MS=5000
+      - CHECKOUT_QUEUE_CONCURRENCY=5
+      - CHECKOUT_MAX_RETRIES=5
+    depends_on:
+      redis:
+        condition: service_healthy
+    restart: unless-stopped
+
+volumes:
+  redis_data:
